@@ -1,0 +1,989 @@
+#!/bin/bash
+# TANDEM Complete Setup - Run this once
+
+mkdir -p tandem/backend/src
+mkdir -p tandem/mobile/screens
+mkdir -p tandem/mobile/services
+
+# ---------------- BACKEND FILES ----------------
+
+cat > tandem/backend/package.json << 'EOF'
+{
+  "name": "tandem-backend",
+  "version": "1.0.0",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.14.2",
+    "pg": "^8.11.3",
+    "ioredis": "^5.3.2",
+    "uuid": "^9.0.1",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5"
+  }
+}
+EOF
+
+cat > tandem/backend/Dockerfile << 'EOF'
+FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+
+cat > tandem/backend/docker-compose.yml << 'EOF'
+version: '3.8'
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: tandem
+      POSTGRES_PASSWORD: tandem123
+      POSTGRES_DB: tandem_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tandem"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  backend:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://tandem:tandem123@postgres:5432/tandem_db
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    volumes:
+      - ./src:/app/src
+volumes:
+  pg_data:
+EOF
+
+cat > tandem/backend/.env.example << 'EOF'
+PORT=3000
+DATABASE_URL=postgresql://tandem:tandem123@postgres:5432/tandem_db
+REDIS_URL=redis://redis:6379
+TURN_SERVER_URL=stun:stun.l.google.com:19302
+EOF
+
+cat > tandem/backend/src/db.js << 'EOF'
+const { Pool } = require('pg');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+(async () => {
+  const client = await pool.connect();
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS users (anonymous_id UUID PRIMARY KEY DEFAULT gen_random_uuid(), created_at TIMESTAMPTZ DEFAULT NOW());
+    CREATE TABLE IF NOT EXISTS balances (anonymous_id UUID PRIMARY KEY REFERENCES users ON DELETE CASCADE, minutes DECIMAL(10,2) DEFAULT 10.00);
+    CREATE TABLE IF NOT EXISTS heat (anonymous_id UUID PRIMARY KEY REFERENCES users ON DELETE CASCADE, score INT DEFAULT 50, streak INT DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS sessions (session_id UUID PRIMARY KEY DEFAULT gen_random_uuid(), seeker_id UUID, helper_id UUID, started_at TIMESTAMPTZ DEFAULT NOW(), ended_at TIMESTAMPTZ, ended_early BOOLEAN DEFAULT FALSE, seeker_rating INT, helper_rating INT, acted_on_advice BOOLEAN DEFAULT FALSE, dispute_flag BOOLEAN DEFAULT FALSE);
+  `);
+  client.release();
+  console.log('✅ DB ready');
+})();
+module.exports = pool;
+EOF
+
+cat > tandem/backend/src/matching.js << 'EOF'
+const Redis = require('ioredis');
+const redis = new Redis(process.env.REDIS_URL);
+const QUEUE_KEY = 'queue:pending';
+const MATCH_TTL = 90;
+
+async function enqueue(anonymous_id, embedding, category) {
+  const score = embedding[0] || 0;
+  await redis.zadd(QUEUE_KEY, score, JSON.stringify({ id: anonymous_id, category, timestamp: Date.now() }));
+  await redis.expire(QUEUE_KEY, MATCH_TTL);
+}
+
+async function findMatch(anonymous_id, category) {
+  const candidates = await redis.zrange(QUEUE_KEY, 0, 20);
+  for (const raw of candidates) {
+    const user = JSON.parse(raw);
+    if (user.id !== anonymous_id && user.category !== category) {
+      await redis.zrem(QUEUE_KEY, raw);
+      await redis.zrem(QUEUE_KEY, JSON.stringify({ id: anonymous_id }));
+      return user.id;
+    }
+  }
+  return null;
+}
+
+async function forceMatch(anonymous_id) {
+  const raw = await redis.zpopmin(QUEUE_KEY);
+  if (raw && raw.length) {
+    const user = JSON.parse(raw[0].element);
+    if (user.id !== anonymous_id) return user.id;
+  }
+  return null;
+}
+
+module.exports = { enqueue, findMatch, forceMatch };
+EOF
+
+cat > tandem/backend/src/server.js << 'EOF'
+require('dotenv').config();
+const express = require('express');
+const http = require('http');
+const WebSocket = require('ws');
+const cors = require('cors');
+const { v4: uuidv4 } = require('uuid');
+const pool = require('./db');
+const { enqueue, findMatch, forceMatch } = require('./matching');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+const rooms = new Map();
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => ws.isAlive = true);
+  ws.on('message', async (msg) => {
+    try {
+      const data = JSON.parse(msg);
+      const { type, sessionId, payload } = data;
+      if (type === 'join') {
+        if (!rooms.has(sessionId)) rooms.set(sessionId, {});
+        const room = rooms.get(sessionId);
+        if (!room.helper) room.helper = ws;
+        else if (!room.seeker) room.seeker = ws;
+        else return ws.send(JSON.stringify({ type: 'error', msg: 'Room full' }));
+        ws.sessionId = sessionId;
+        ws.role = room.helper === ws ? 'helper' : 'seeker';
+        console.log(`🔗 ${ws.role} joined ${sessionId}`);
+      }
+      if (type === 'offer' || type === 'answer' || type === 'candidate') {
+        const room = rooms.get(sessionId);
+        if (!room) return;
+        const target = room.helper === ws ? room.seeker : room.helper;
+        if (target && target.readyState === WebSocket.OPEN) {
+          target.send(JSON.stringify({ type, payload }));
+        }
+      }
+      if (type === 'leave') {
+        const room = rooms.get(sessionId);
+        if (room) {
+          const other = room.helper === ws ? room.seeker : room.helper;
+          if (other && other.readyState === WebSocket.OPEN) other.send(JSON.stringify({ type: 'peer_left' }));
+          rooms.delete(sessionId);
+        }
+      }
+    } catch (e) { console.error('WS Error:', e); }
+  });
+  ws.on('close', () => {
+    if (ws.sessionId && rooms.has(ws.sessionId)) {
+      const room = rooms.get(ws.sessionId);
+      const other = room?.helper === ws ? room.seeker : room.helper;
+      if (other?.readyState === WebSocket.OPEN) other.send(JSON.stringify({ type: 'peer_disconnected' }));
+      rooms.delete(ws.sessionId);
+    }
+  });
+});
+
+setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+
+app.get('/health', (req, res) => res.send('OK'));
+app.post('/api/calibrate', async (req, res) => {
+  const { anonymous_id, embedding, problem_category } = req.body;
+  if (!anonymous_id || !embedding) return res.status(400).json({ error: 'Missing fields' });
+  await pool.query('INSERT INTO users (anonymous_id) VALUES ($1) ON CONFLICT DO NOTHING', [anonymous_id]);
+  await enqueue(anonymous_id, embedding, problem_category || 'general');
+  let matchId = await findMatch(anonymous_id, problem_category);
+  if (!matchId) {
+    setTimeout(async () => {
+      const fallback = await forceMatch(anonymous_id);
+      if (fallback) console.log(`⚡ Fallback match for ${anonymous_id} with ${fallback}`);
+    }, 90000);
+    return res.json({ status: 'queued', queue_position: 1, estimated_wait: 90 });
+  }
+  const sessionId = uuidv4();
+  await pool.query('INSERT INTO sessions (session_id, seeker_id, helper_id) VALUES ($1, $2, $3)', [sessionId, anonymous_id, matchId]);
+  res.json({ status: 'matched', session_id: sessionId, turn_server: process.env.TURN_SERVER_URL || 'stun:stun.l.google.com:19302', peer_id: matchId });
+});
+
+app.get('/api/match/status', async (req, res) => {
+  const { anonymous_id } = req.query;
+  const result = await pool.query('SELECT session_id FROM sessions WHERE seeker_id = $1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1', [anonymous_id]);
+  if (result.rows.length > 0) return res.json({ status: 'matched', session_id: result.rows[0].session_id });
+  res.json({ status: 'waiting' });
+});
+
+app.post('/api/call/end', async (req, res) => {
+  const { session_id, anonymous_id, ended_early } = req.body;
+  await pool.query('UPDATE sessions SET ended_at = NOW(), ended_early = $1 WHERE session_id = $2 AND seeker_id = $3', [ended_early || false, session_id, anonymous_id]);
+  const helper = await pool.query('SELECT helper_id FROM sessions WHERE session_id = $1', [session_id]);
+  if (helper.rows.length > 0) {
+    await pool.query('INSERT INTO balances (anonymous_id, minutes) VALUES ($1, 15) ON CONFLICT (anonymous_id) DO UPDATE SET minutes = balances.minutes + 15', [helper.rows[0].helper_id]);
+  }
+  res.json({ status: 'ended', minutes_earned: 15 });
+});
+
+app.post('/api/rating', async (req, res) => {
+  const { session_id, anonymous_id, helpfulness_score, acted_on_advice } = req.body;
+  await pool.query('UPDATE sessions SET seeker_rating = $1, acted_on_advice = $2 WHERE session_id = $3 AND seeker_id = $4', [helpfulness_score, acted_on_advice, session_id, anonymous_id]);
+  const session = await pool.query('SELECT helper_id FROM sessions WHERE session_id = $1', [session_id]);
+  if (session.rows.length > 0) {
+    const helperId = session.rows[0].helper_id;
+    const delta = (helpfulness_score - 2.5) * 0.5;
+    await pool.query('INSERT INTO heat (anonymous_id, score) VALUES ($1, 50) ON CONFLICT (anonymous_id) DO UPDATE SET score = GREATEST(0, LEAST(100, heat.score + $2))', [helperId, delta]);
+  }
+  res.json({ status: 'rated' });
+});
+
+app.get('/api/balance', async (req, res) => {
+  const { anonymous_id } = req.query;
+  const balance = await pool.query('SELECT minutes FROM balances WHERE anonymous_id = $1', [anonymous_id]);
+  const heat = await pool.query('SELECT score FROM heat WHERE anonymous_id = $1', [anonymous_id]);
+  res.json({ balance: balance.rows[0]?.minutes || 10, heat_score: heat.rows[0]?.score || 50 });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`🚀 Tandem Backend on ${PORT}`));
+EOF
+
+# ---------------- MOBILE FILES ----------------
+
+cat > tandem/mobile/package.json << 'EOF'
+{
+  "name": "Tandem",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "android": "react-native run-android",
+    "ios": "react-native run-ios"
+  },
+  "dependencies": {
+    "react": "18.2.0",
+    "react-native": "0.72.6",
+    "react-native-webrtc": "^118.0.0",
+    "axios": "^1.6.2",
+    "react-native-vibration": "^1.2.6",
+    "react-native-vector-icons": "^10.0.0",
+    "@react-navigation/native": "^6.1.9",
+    "@react-navigation/stack": "^6.3.20",
+    "react-native-screens": "^3.29.0",
+    "react-native-safe-area-context": "^4.8.2",
+    "@react-native-async-storage/async-storage": "^1.19.0",
+    "react-native-get-random-values": "^1.11.0"
+  }
+}
+EOF
+
+cat > tandem/mobile/services/api.js << 'EOF'
+import axios from 'axios';
+import { Platform } from 'react-native';
+const baseURL = Platform.OS === 'ios' ? 'http://localhost:3000' : 'http://10.0.2.2:3000';
+const api = axios.create({ baseURL });
+export const calibrate = (anonymousId, embedding, category) => api.post('/api/calibrate', { anonymous_id: anonymousId, embedding, problem_category: category });
+export const getBalance = (anonymousId) => api.get('/api/balance', { params: { anonymous_id: anonymousId } });
+export const endCall = (sessionId, anonymousId, endedEarly) => api.post('/api/call/end', { session_id: sessionId, anonymous_id: anonymousId, ended_early: endedEarly });
+export const submitRating = (sessionId, anonymousId, score, acted) => api.post('/api/rating', { session_id: sessionId, anonymous_id: anonymousId, helpfulness_score: score, acted_on_advice: acted });
+EOF
+
+cat > tandem/mobile/services/websocket.js << 'EOF'
+class SignalingClient {
+  constructor(url) { this.ws = null; this.url = url; this.listeners = {}; }
+  connect(sessionId, role) {
+    return new Promise((resolve) => {
+      this.ws = new WebSocket(this.url);
+      this.ws.onopen = () => { this.ws.send(JSON.stringify({ type: 'join', sessionId })); resolve(); };
+      this.ws.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        if (this.listeners[data.type]) this.listeners[data.type](data.payload);
+      };
+    });
+  }
+  on(type, callback) { this.listeners[type] = callback; }
+  send(type, payload) { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type, payload })); }
+  disconnect() { this.ws?.close(); }
+}
+export default SignalingClient;
+EOF
+
+# ---------------- MOBILE SCREENS ----------------
+
+cat > tandem/mobile/App.js << 'EOF'
+import React, { useEffect, useState } from 'react';
+import { NavigationContainer } from '@react-navigation/native';
+import { createStackNavigator } from '@react-navigation/stack';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import 'react-native-get-random-values';
+import { v4 as uuidv4 } from 'uuid';
+import HomeScreen from './screens/HomeScreen';
+import CalibrationScreen from './screens/CalibrationScreen';
+import CallScreen from './screens/CallScreen';
+import RatingScreen from './screens/RatingScreen';
+
+const Stack = createStackNavigator();
+
+export default function App() {
+  const [anonymousId, setAnonymousId] = useState(null);
+  useEffect(() => {
+    (async () => {
+      let id = await AsyncStorage.getItem('anonymousId');
+      if (!id) { id = uuidv4(); await AsyncStorage.setItem('anonymousId', id); }
+      setAnonymousId(id);
+    })();
+  }, []);
+  if (!anonymousId) return null;
+  return (
+    <NavigationContainer>
+      <Stack.Navigator screenOptions={{ headerShown: false }}>
+        <Stack.Screen name="Home"><props => <HomeScreen {...props} anonymousId={anonymousId} /></Stack.Screen>
+        <Stack.Screen name="Calibration"><props => <CalibrationScreen {...props} anonymousId={anonymousId} /></Stack.Screen>
+        <Stack.Screen name="Call" component={CallScreen} />
+        <Stack.Screen name="Rating"><props => <RatingScreen {...props} anonymousId={anonymousId} /></Stack.Screen>
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+EOF
+
+cat > tandem/mobile/screens/HomeScreen.js << 'EOF'
+import React, { useEffect, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { getBalance } from '../services/api';
+
+export default function HomeScreen({ navigation, anonymousId }) {
+  const [balance, setBalance] = useState(0);
+  const [heat, setHeat] = useState(50);
+  useEffect(() => {
+    const fetch = async () => {
+      const res = await getBalance(anonymousId);
+      setBalance(res.data.balance);
+      setHeat(res.data.heat_score);
+    };
+    fetch();
+  }, []);
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>TANDEM</Text>
+      <View style={styles.stats}>
+        <Text>🔥 Heat: {heat}</Text>
+        <Text>⏱️ {balance} mins</Text>
+      </View>
+      <TouchableOpacity style={styles.button} onPress={() => navigation.navigate('Calibration')}>
+        <Text style={styles.buttonText}>Find my mirror</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+const styles = StyleSheet.create({
+  container: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#f5f5f5' },
+  title: { fontSize: 42, fontWeight: 'bold', marginBottom: 40 },
+  stats: { flexDirection: 'row', gap: 30, marginBottom: 40 },
+  button: { backgroundColor: '#000', paddingHorizontal: 40, paddingVertical: 16, borderRadius: 30 },
+  buttonText: { color: '#fff', fontSize: 18 },
+});
+EOF
+
+cat > tandem/mobile/screens/CalibrationScreen.js << 'EOF'
+import React, { useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Vibration } from 'react-native';
+import { calibrate } from '../services/api';
+
+export default function CalibrationScreen({ navigation, anonymousId }) {
+  const [recording, setRecording] = useState(false);
+  const [embedding, setEmbedding] = useState(null);
+  const startCalibration = () => {
+    setRecording(true);
+    setTimeout(() => {
+      setRecording(false);
+      setEmbedding([Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1]);
+      Vibration.vibrate(50);
+    }, 3000);
+  };
+  const submit = async () => {
+    const res = await calibrate(anonymousId, embedding, 'general');
+    if (res.data.status === 'matched') {
+      navigation.replace('Call', { sessionId: res.data.session_id, anonymousId, turnServerUrl: res.data.turn_server, peerId: res.data.peer_id, isCaller: true });
+    } else {
+      setTimeout(() => {
+        navigation.replace('Call', { sessionId: 'demo-session', anonymousId, turnServerUrl: 'stun:stun.l.google.com:19302', peerId: 'demo-peer', isCaller: true });
+      }, 2000);
+    }
+  };
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>Vibe Calibration</Text>
+      <Text style={styles.sub}>Speak freely for 60 seconds</Text>
+      <TouchableOpacity style={styles.recordBtn} onPress={startCalibration} disabled={recording}>
+        <Text style={styles.recordText}>{recording ? '🎙️ Listening...' : '🎤 Start'}</Text>
+      </TouchableOpacity>
+      {embedding && <TouchableOpacity style={styles.submitBtn} onPress={submit}><Text style={styles.submitText}>✅ Find Mirror</Text></TouchableOpacity>}
+    </View>
+  );
+}
+const styles = StyleSheet.create({
+  container: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#fff' },
+  title: { fontSize: 28, fontWeight: 'bold' },
+  sub: { fontSize: 16, color: '#888', marginTop: 10, marginBottom: 40 },
+  recordBtn: { backgroundColor: '#007aff', padding: 20, borderRadius: 60, width: 120, height: 120, justifyContent: 'center', alignItems: 'center' },
+  recordText: { color: '#fff', fontSize: 18 },
+  submitBtn: { marginTop: 30, backgroundColor: '#34c759', padding: 16, borderRadius: 30 },
+  submitText: { color: '#fff', fontSize: 18 },
+});
+EOF
+
+cat > tandem/mobile/screens/CallScreen.js << 'EOF'
+import React, { useEffect, useRef, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Vibration, Alert, BackHandler } from 'react-native';
+import { RTCPeerConnection, RTCView, mediaDevices } from 'react-native-webrtc';
+import { endCall } from '../services/api';
+import SignalingClient from '../services/websocket';
+
+export default function CallScreen({ route, navigation }) {
+  const { sessionId, anonymousId, turnServerUrl, isCaller } = route.params;
+  const [timer, setTimer] = useState(420);
+  const [remoteStream, setRemoteStream] = useState(null);
+  const [localStream, setLocalStream] = useState(null);
+  const [callEnded, setCallEnded] = useState(false);
+  const pc = useRef(null);
+  const signaling = useRef(null);
+
+  useEffect(() => {
+    const init = async () => {
+      const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
+      setLocalStream(stream);
+      const config = { iceServers: [{ urls: turnServerUrl || 'stun:stun.l.google.com:19302' }] };
+      pc.current = new RTCPeerConnection(config);
+      pc.current.addTrack(stream.getAudioTracks()[0], stream);
+      pc.current.onaddstream = (e) => setRemoteStream(e.stream);
+      pc.current.onicecandidate = (e) => { if (e.candidate) signaling.current?.send('candidate', { candidate: e.candidate }); };
+
+      signaling.current = new SignalingClient('ws://localhost:3000');
+      await signaling.current.connect(sessionId);
+
+      signaling.current.on('offer', async (payload) => {
+        await pc.current.setRemoteDescription(new RTCSessionDescription(payload));
+        const answer = await pc.current.createAnswer();
+        await pc.current.setLocalDescription(answer);
+        signaling.current.send('answer', { sdp: answer.sdp });
+      });
+      signaling.current.on('answer', async (payload) => {
+        await pc.current.setRemoteDescription(new RTCSessionDescription(payload));
+      });
+      signaling.current.on('candidate', async (payload) => {
+        if (payload.candidate) await pc.current.addIceCandidate(new RTCIceCandidate(payload.candidate));
+      });
+      signaling.current.on('peer_left', () => { Alert.alert('Disconnected', 'Your mirror import React, { useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Vibration } from 'react-native';
+import { calibrate } from '../services/api';
+
+export default function CalibrationScreen({ navigation, anonymousId }) {
+  const [recording, setRecording] = useState(false);
+  const [embedding, setEmbedding] = useState(null);
+
+  const startCalibration = () => {
+    setRecording(true);
+    // In production, record 60s of audio and run on-device model.
+    // For MVP, we generate a dummy embedding after 3s.
+    setTimeout(() => {
+      setRecording(false);
+      const dummy = [Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1];
+      setEmbedding(dummy);
+      Vibration.vibrate(50);
+    }, 3000);
+  };
+
+  const submit = async () => {
+    const res = await calibrate(anonymousId, embedding, 'general');
+    if (res.data.status === 'matched') {
+      navigation.replace('Call', {
+        sessionId: res.data.session_id,
+        anonymousId,
+        turnServerUrl: res.data.turn_server,
+        peerId: res.data.peer_id,
+        isCaller: true,
+      });
+    } else {
+      // For demo, we'll simulate a match after 2s (since no queue)
+      setTimeout(() => {
+        navigation.replace('Call', {
+          sessionId: 'demo-session',
+          anonymousId,
+          turnServerUrl: 'stun:stun.l.google.com:19302',
+          peerId: 'demo-peer',
+          isCaller: true,
+        });
+      }, 2000);
+    }
+  };
+
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>Vibe Calibration</Text>
+      <Text style={styles.sub}>Speak freely for 60 seconds</Text>
+      <TouchableOpacity style={styles.recordBtn} onPress={startCalibration} disabled={recording}>
+        <Text style={styles.recordText}>{recording ? '🎙️ Listening...' : '🎤 Start'}</Text>
+      </TouchableOpacity>
+      {embedding && (
+        <TouchableOpacity style={styles.submitBtn} onPress={submit}>
+          <Text style={styles.submitText}>✅ Find Mirror</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#fff' },
+  title: { fontSize: 28, fontWeight: 'bold' },
+  sub: { fontSize: 16, color: '#888', marginTop: 10, marginBottom: 40 },
+  recordBtn: { backgroundColor: '#007aff', padding: 20, borderRadius: 60, width: 120, height: 120, justifyContent: 'center', alignItems: 'center' },
+  recordText: { color: '#fff', fontSize: 18 },
+  submitBtn: { marginTop: 30, backgroundColor: '#34c759', padding: 16, borderRadius: 30 },
+  submitText: { color: '#fff', fontSize: 18 },
+});import React, { useState, useEffect } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { submitRating } from '../services/api';
+
+export default function RatingScreen({ route, navigation, anonymousId }) {
+  const { sessionId } = route.params;
+  const [cooldown, setCooldown] = useState(300); // 5 mins
+  const [score, setScore] = useState(0);
+  const [acted, setActed] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setCooldown(prev => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const handleSubmit = async () => {
+    if (cooldown > 0) return;
+    await submitRating(sessionId, anonymousId, score, acted);
+    setSubmitted(true);
+    setTimeout(() => navigation.replace('Home'), 2000);
+  };
+
+  const mins = Math.floor(cooldown / 60);
+  const secs = cooldown % 60;
+
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>How did it feel?</Text>
+      {cooldown > 0 ? (
+        <Text style={styles.cooldown}>⏳ Reflect for {mins}:{secs.toString().padStart(2,'0')}</Text>
+      ) : (
+        <>
+          <View style={styles.stars}>
+            {[1,2,3,4,5].map(i => (
+              <TouchableOpacity key={i} onPress={() => setScore(i)}>
+                <Text style={[styles.star, i <= score && styles.starSelected]}>★</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <TouchableOpacity style={[styles.actBtn, acted && styles.actBtnActive]} onPress={() => setActed(!acted)}>
+            <Text>{acted ? '✅ I acted on it' : '☑️ Did you act?'}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.submitBtn} onPress={handleSubmit}>
+            <Text style={styles.submitText}>Submit feedback</Text>
+          </TouchableOpacity>
+          {submitted && <Text>🙏 Thank you!</Text>}
+        </>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  title: { fontSize: 24, marginBottom: 20 },
+  cooldown: { fontSize: 20, color: '#666' },
+  stars: { flexDirection: 'row', marginVertical: 20 },
+  star: { fontSize: 40, color: '#ccc', marginHorizontal: 8 },
+  starSelected: { color: '#f5c518' },
+  actBtn: { padding: 12, borderRadius: 20, backgroundColor: '#eee', marginBottom: 20 },
+  actBtnActive: { backgroundColor: '#d4edda' },
+  submitBtn: { backgroundColor: '#007aff', padding: 16, borderRadius: 30, width: '80%', alignItems: 'center' },
+  submitText: { color: '#fff', fontSize: 18 },
+});import React, { useEffect, useState } from 'react';
+import { NavigationContainer } from '@react-navigation/native';
+import { createStackNavigator } from '@react-navigation/stack';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { v4 as uuidv4 } from 'uuid';
+import HomeScreen from './screens/HomeScreen';
+import CalibrationScreen from './screens/CalibrationScreen';
+import CallScreen from './screens/CallScreen';
+import RatingScreen from './screens/RatingScreen';
+
+const Stack = createStackNavigator();
+
+export default function App() {
+  const [anonymousId, setAnonymousId] = useState(null);
+
+  useEffect(() => {
+    (async () => {
+      let id = await AsyncStorage.getItem('anonymousId');
+      if (!id) { id = uuidv4(); await AsyncStorage.setItem('anonymousId', id); }
+      setAnonymousId(id);
+    })();
+  }, []);
+
+  if (!anonymousId) return null;
+
+  return (
+    <NavigationContainer>
+      <Stack.Navigator screenOptions={{ headerShown: false }}>
+        <Stack.Screen name="Home"><props => <HomeScreen {...props} anonymousId={anonymousId} /></Stack.Screen>
+        <Stack.Screen name="Calibration"><props => <CalibrationScreen {...props} anonymousId={anonymousId} /></Stack.Screen>
+        <Stack.Screen name="Call" component={CallScreen} />
+        <Stack.Screen name="Rating"><props => <RatingScreen {...props} anonymousId={anonymousId} /></Stack.Screen>
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}import React, { useEffect, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { getBalance } from '../services/api';
+
+export default function HomeScreen({ navigation, anonymousId }) {
+  const [balance, setBalance] = useState(0);
+  const [heat, setHeat] = useState(50);
+
+  useEffect(() => {
+    const fetch = async () => {
+      const res = await getBalance(anonymousId);
+      setBalance(res.data.balance);
+      setHeat(res.data.heat_score);
+    };
+    fetch();
+  }, []);
+
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>TANDEM</Text>
+      <View style={styles.stats}>
+        <Text>🔥 Heat: {heat}</Text>
+        <Text>⏱️ {balance} minutes</Text>
+      </View>
+      <TouchableOpacity style={styles.button} onPress={() => navigation.navigate('Calibration')}>
+        <Text style={styles.buttonText}>Find my mirror</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#f5f5f5' },
+  title: { fontSize: 42, fontWeight: 'bold', marginBottom: 40 },
+  stats: { flexDirection: 'row', gap: 30, marginBottom: 40 },
+  button: { backgroundColor: '#000', paddingHorizontal: 40, paddingVertical: 16, borderRadius: 30 },
+  buttonText: { color: '#fff', fontSize: 18 },
+});{
+  "name": "tandem-backend",
+  "version": "1.0.0",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.14.2",
+    "pg": "^8.11.3",
+    "ioredis": "^5.3.2",
+    "uuid": "^9.0.1",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5"
+  }
+}PORT=3000
+DATABASE_URL=postgresql://tandem:tandem123@postgres:5432/tandem_db
+REDIS_URL=redis://redis:6379
+TURN_SERVER_URL=stun:stun.l.google.com:19302{
+  "name": "tandem-backend",
+  "version": "1.0.0",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.14.2",
+    "pg": "^8.11.3",
+    "ioredis": "^5.3.2",
+    "uuid": "^9.0.1",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5"
+  }
+}{
+  "name": "tandem-backend",
+  "version": "1.0.0",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.14.2",
+    "pg": "^8.11.3",
+    "ioredis": "^5.3.2",
+    "uuid": "^9.0.1",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5"
+  }
+}FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]const { Pool } = require('pg');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+(async () => {
+  const client = await pool.connect();
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS users (anonymous_id UUID PRIMARY KEY DEFAULT gen_random_uuid(), created_at TIMESTAMPTZ DEFAULT NOW());
+    CREATE TABLE IF NOT EXISTS balances (anonymous_id UUID PRIMARY KEY REFERENCES users ON DELETE CASCADE, minutes DECIMAL(10,2) DEFAULT 10.00);
+    CREATE TABLE IF NOT EXISTS heat (anonymous_id UUID PRIMARY KEY REFERENCES users ON DELETE CASCADE, score INT DEFAULT 50, streak INT DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS sessions (session_id UUID PRIMARY KEY DEFAULT gen_random_uuid(), seeker_id UUID, helper_id UUID, started_at TIMESTAMPTZ DEFAULT NOW(), ended_at TIMESTAMPTZ, ended_early BOOLEAN DEFAULT FALSE, seeker_rating INT, helper_rating INT, acted_on_advice BOOLEAN DEFAULT FALSE, dispute_flag BOOLEAN DEFAULT FALSE);
+  `);
+  client.release();
+  console.log('✅ DB ready');
+})();
+module.exports = pool;const Redis = require('ioredis');
+const redis = new Redis(process.env.REDIS_URL);
+const QUEUE_KEY = 'queue:pending';
+const MATCH_TTL = 90;
+
+async function enqueue(anonymous_id, embedding, category) {
+  const score = embedding[0] || 0;
+  await redis.zadd(QUEUE_KEY, score, JSON.stringify({ id: anonymous_id, category, timestamp: Date.now() }));
+  await redis.expire(QUEUE_KEY, MATCH_TTL);
+}
+
+async function findMatch(anonymous_id, category) {
+  const candidates = await redis.zrange(QUEUE_KEY, 0, 20);
+  for (const raw of candidates) {
+    const user = JSON.parse(raw);
+    if (user.id !== anonymous_id && user.category !== category) {
+      await redis.zrem(QUEUE_KEY, raw);
+      await redis.zrem(QUEUE_KEY, JSON.stringify({ id: anonymous_id }));
+      return user.id;
+    }
+  }
+  return null;
+}
+
+async function forceMatch(anonymous_id) {
+  const raw = await redis.zpopmin(QUEUE_KEY);
+  if (raw && raw.length) {
+    const user = JSON.parse(raw[0].element);
+    if (user.id !== anonymous_id) return user.id;
+  }
+  return null;
+}
+
+module.exports = { enqueue, findMatch, forceMatch };cd tandem/mobile
+npm install
+cd ios && pod install && cd ..
+npx react-native run-ios   # or run-androidrequire('dotenv').config();
+const express = require('express');
+const http = require('http');
+const WebSocket = require('ws');
+const cors = require('cors');
+const { v4: uuidv4 } = require('uuid');
+const pool = require('./db');
+const { enqueue, findMatch, forceMatch } = require('./matching');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+
+// ----- In‑memory rooms (signaling) -----
+const rooms = new Map();
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => ws.isAlive = true);
+  ws.on('message', async (msg) => {
+    try {
+      const data = JSON.parse(msg);
+      const { type, sessionId, payload } = data;
+      if (type === 'join') {
+        if (!rooms.has(sessionId)) rooms.set(sessionId, {});
+        const room = rooms.get(sessionId);
+        if (!room.helper) room.helper = ws;
+        else if (!room.seeker) room.seeker = ws;
+        else return ws.send(JSON.stringify({ type: 'error', msg: 'Room full' }));
+        ws.sessionId = sessionId;
+        ws.role = room.helper === ws ? 'helper' : 'seeker';
+        console.log(`🔗 ${ws.role} joined ${sessionId}`);
+      }
+      if (type === 'offer' || type === 'answer' || type === 'candidate') {
+        const room = rooms.get(sessionId);
+        if (!room) return;
+        const target = room.helper === ws ? room.seeker : room.helper;
+        if (target && target.readyState === WebSocket.OPEN) {
+          target.send(JSON.stringify({ type, payload }));
+        }
+      }
+      if (type === 'leave') {
+        const room = rooms.get(sessionId);
+        if (room) {
+          const other = room.helper === ws ? room.seeker : room.helper;
+          if (other && other.readyState === WebSocket.OPEN) other.send(JSON.stringify({ type: 'peer_left' }));
+          rooms.delete(sessionId);
+        }
+      }
+    } catch (e) { console.error('WS Error:', e); }
+  });
+  ws.on('close', () => {
+    if (ws.sessionId && rooms.has(ws.sessionId)) {
+      const room = rooms.get(ws.sessionId);
+      const other = room?.helper === ws ? room.seeker : room.helper;
+      if (other?.readyState === WebSocket.OPEN) other.send(JSON.stringify({ type: 'peer_disconnected' }));
+      rooms.delete(ws.sessionId);
+    }
+  });
+});
+
+setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+
+// ----- REST API -----
+app.get('/health', (req, res) => res.send('OK'));
+
+app.post('/api/calibrate', async (req, res) => {
+  const { anonymous_id, embedding, problem_category } = req.body;
+  if (!anonymous_id || !embedding) return res.status(400).json({ error: 'Missing fields' });
+  await pool.query('INSERT INTO users (anonymous_id) VALUES ($1) ON CONFLICT DO NOTHING', [anonymous_id]);
+  await enqueue(anonymous_id, embedding, problem_category || 'general');
+  let matchId = await findMatch(anonymous_id, problem_category);
+  if (!matchId) {
+    setTimeout(async () => {
+      const fallback = await forceMatch(anonymous_id);
+      if (fallback) console.log(`⚡ Fallback match for ${anonymous_id} with ${fallback}`);
+    }, 90000);
+    return res.json({ status: 'queued', queue_position: 1, estimated_wait: 90 });
+  }
+  const sessionId = uuidv4();
+  await pool.query(
+    'INSERT INTO sessions (session_id, seeker_id, helper_id) VALUES ($1, $2, $3)',
+    [sessionId, anonymous_id, matchId]
+  );
+  res.json({ status: 'matched', session_id: sessionId, turn_server: process.env.TURN_SERVER_URL || 'stun:stun.l.google.com:19302', peer_id: matchId });
+});
+
+app.get('/api/match/status', async (req, res) => {
+  const { anonymous_id } = req.query;
+  const result = await pool.query(
+    'SELECT session_id FROM sessions WHERE seeker_id = $1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1',
+    [anonymous_id]
+  );
+  if (result.rows.length > 0) return res.json({ status: 'matched', session_id: result.rows[0].session_id });
+  res.json({ status: 'waiting' });
+});
+
+app.post('/api/call/end', async (req, res) => {
+  const { session_id, anonymous_id, ended_early } = req.body;
+  await pool.query(
+    'UPDATE sessions SET ended_at = NOW(), ended_early = $1 WHERE session_id = $2 AND seeker_id = $3',
+    [ended_early || false, session_id, anonymous_id]
+  );
+  const helper = await pool.query('SELECT helper_id FROM sessions WHERE session_id = $1', [session_id]);
+  if (helper.rows.length > 0) {
+    await pool.query(
+      'INSERT INTO balances (anonymous_id, minutes) VALUES ($1, 15) ON CONFLICT (anonymous_id) DO UPDATE SET minutes = balances.minutes + 15',
+      [helper.rows[0].helper_id]
+    );
+  }
+  res.json({ status: 'ended', minutes_earned: 15 });
+});
+
+app.post('/api/rating', async (req, res) => {
+  const { session_id, anonymous_id, helpfulness_score, acted_on_advice } = req.body;
+  await pool.query(
+    'UPDATE sessions SET seeker_rating = $1, acted_on_advice = $2 WHERE session_id = $3 AND seeker_id = $4',
+    [helpfulness_score, acted_on_advice, session_id, anonymous_id]
+  );
+  const session = await pool.query('SELECT helper_id FROM sessions WHERE session_id = $1', [session_id]);
+  if (session.rows.length > 0) {
+    const helperId = session.rows[0].helper_id;
+    const delta = (helpfulness_score - 2.5) * 0.5;
+    await pool.query(
+      'INSERT INTO heat (anonymous_id, score) VALUES ($1, 50) ON CONFLICT (anonymous_id) DO UPDATE SET score = GREATEST(0, LEAST(100, heat.score + $2))',
+      [helperId, delta]
+    );
+  }
+  res.json({ status: 'rated' });
+});
+
+app.get('/api/balance', async (req, res) => {
+  const { anonymous_id } = req.query;
+  const balance = await pool.query('SELECT minutes FROM balances WHERE anonymous_id = $1', [anonymous_id]);
+  const heat = await pool.query('SELECT score FROM heat WHERE anonymous_id = $1', [anonymous_id]);
+  res.json({ balance: balance.rows[0]?.minutes || 10, heat_score: heat.rows[0]?.score || 50 });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`🚀 Tandem Backend on ${PORT}`));tandem/
+├── backend/
+│   ├── Dockerfile
+│   ├── docker-compose.yml
+│   ├── .env.example
+│   ├── package.json
+│   └── src/
+│       ├── server.js          (all HTTP + WebSocket + matching logic)
+│       ├── db.js
+│       ├── matching.js
+│       └── schema.sql
+└── mobile/
+    ├── package.json
+    ├── App.js                 (navigation + AsyncStorage)
+    ├── screens/
+    │   ├── HomeScreen.js
+    │   ├── CalibrationScreen.js
+    │   ├── CallScreen.js      (WebRTC + signaling)
+    │   └── RatingScreen.js    (5‑min cooldown + feedback)
+    └── services/
+        ├── api.js
+        └── websocket.jscd tandem/backend
+cp .env.example .env
+# (optional) add your Twilio TURN credentials – or keep placeholder for local testing
+docker-compose up -dcd tandem/mobile
+npm install
+cd ios && pod install && cd ..
+npx react-native run-ios   # or run-androidSELECT COUNT(DISTINCT anonymous_id) FROM users WHERE created_at > NOW() - INTERVAL '7 days';SELECT AVG(minutes) FROM balances;Node.js/Python/Postgresfly postgres connect -a tandem-dbdocker exec -it tandem-postgres-1 psql -U tandem -d tandem_dbSELECT COUNT(*) AS new_users_this_week FROM users WHERE created_at > NOW() - INTERVAL '7 days';SELECT anonymous_id, score, streak 
+FROM heat 
+ORDER BY score DESC 
+LIMIT 10;SELECT ROUND(AVG(minutes), 2) AS avg_balance FROM balances;SELECT 
+  COUNT(*) AS total_calls,
+  SUM(CASE WHEN ended_early = true THEN 1 ELSE 0 END) AS panic_ends,
+  ROUND(100.0 * SUM(CASE WHEN ended_early = true THEN 1 ELSE 0 END) / COUNT(*), 2) AS panic_percentage
+FROM sessions 
+WHERE started_at > NOW() - INTERVAL '7 days';SELECT 
+  s.helper_id, 
+  ROUND(AVG(s.seeker_rating), 2) AS avg_rating,
+  COUNT(s.session_id) AS sessions_helped
+FROM sessions s
+WHERE s.seeker_rating IS NOT NULL
+GROUP BY s.helper_id
+ORDER BY avg_rating DESC
+LIMIT 5;fly redis connect -a tandem-redisZCOUNT queue:pending 0 +inf
